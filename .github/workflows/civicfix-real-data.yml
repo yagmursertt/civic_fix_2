@@ -1,0 +1,256 @@
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+13
+14
+15
+16
+17
+18
+19
+20
+21
+22
+23
+24
+25
+26
+27
+28
+29
+30
+31
+32
+33
+34
+35
+36
+37
+38
+39
+40
+41
+42
+43
+44
+45
+46
+47
+48
+49
+50
+51
+52
+53
+54
+55
+56
+57
+58
+59
+60
+61
+62
+63
+64
+65
+66
+67
+68
+69
+70
+71
+72
+73
+74
+75
+76
+77
+78
+79
+80
+81
+82
+83
+84
+85
+86
+87
+88
+89
+90
+91
+92
+93
+94
+95
+96
+97
+98
+99
+100
+101
+102
+103
+104
+105
+106
+107
+108
+109
+110
+111
+112
+113
+114
+115
+116
+117
+118
+119
+120
+121
+122
+123
+124
+125
+126
+127
+128
+name: CivicFix - Real Data Benchmark
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_gis:
+        description: 'Download GIS data and run geographic comparison'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      OMP_NUM_THREADS: '2'
+      OPENBLAS_NUM_THREADS: '2'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Prepare standalone analysis scripts
+        run: |
+          mkdir -p civicfix_run/code civicfix_run/results
+          cd civicfix_run
+          cat > requirements.txt <<'CIVICFIX_EOF'
+          numpy
+          pandas
+          scikit-learn>=1.2
+          scipy
+          rasterio
+          joblib
+          requests
+          CIVICFIX_EOF
+          cat > code/fetch_nyc.py <<'CIVICFIX_EOF'
+          """Fetch actual NYC 311 2025 and NOAA metric precipitation. No fallback to synthetic data."""
+          import requests, pandas as pd, io, json, hashlib, time
+          from pathlib import Path
+          from requests.adapters import HTTPAdapter
+          from urllib3.util.retry import Retry
+          s=requests.Session(); s.mount('https://',HTTPAdapter(max_retries=Retry(total=4,backoff_factor=2,status_forcelist=[429,500,502,503,504],allowed_methods=['GET'])))
+          out=Path('raw_data');out.mkdir(exist_ok=True)
+          url='https://data.cityofnewyork.us/resource/erm2-nwe9.json'
+          where="created_date >= '2025-01-01T00:00:00' AND created_date < '2026-01-01T00:00:00' AND complaint_type in ('Street Condition','Sidewalk Condition','Sewer','Root/Sewer/Sidewalk Condition')"
+          select='unique_key,created_date,complaint_type,descriptor,borough,latitude,longitude'
+          def get(p):
+           r=s.get(url,params=p,timeout=180);r.raise_for_status();return r.json()
+          expected=int(get({'$select':'count(*) as n','$where':where})[0]['n'])
+          rows=[];offset=0
+          while offset<expected:
+           batch=get({'$select':select,'$where':where,'$order':'unique_key ASC','$limit':20000,'$offset':offset})
+           if not batch:raise RuntimeError('Unexpected end of NYC records')
+           rows.extend(batch);offset+=len(batch);print('NYC',offset,'/',expected)
+           if len(batch)<20000:break
+           time.sleep(.3)
+          d=pd.DataFrame(rows).reindex(columns=select.split(','));d['latitude']=pd.to_numeric(d.latitude,errors='coerce');d['longitude']=pd.to_numeric(d.longitude,errors='coerce')
+          if len(d)!=expected or d.unique_key.duplicated().any():raise RuntimeError('NYC snapshot count/unique-key mismatch; retry extraction')
+          d.to_csv(out/'nyc311_infra_2025.csv',index=False)
+          noaa='https://www.ncei.noaa.gov/access/services/data/v1'
+          params={'dataset':'daily-summaries','stations':'USW00094728','startDate':'2024-12-29','endDate':'2025-12-31','dataTypes':'PRCP','units':'metric','format':'csv'}
+          r=s.get(noaa,params=params,timeout=180);r.raise_for_status();w=pd.read_csv(io.StringIO(r.text));w['DATE']=pd.to_datetime(w.DATE);w['PRCP']=pd.to_numeric(w.PRCP,errors='coerce')
+          if w.DATE.duplicated().any() or len(w)!=368 or w.PRCP.isna().any() or (w.PRCP<0).any():raise RuntimeError('NOAA series incomplete/invalid; inspect official station data')
+          w[['DATE','PRCP']].to_csv(out/'nyc_centralpark_2025.csv',index=False)
+          files=['nyc311_infra_2025.csv','nyc_centralpark_2025.csv'];meta={'downloaded_utc':pd.Timestamp.now(tz='UTC').isoformat(),'nyc_source':url,'query':where,'expected_count':expected,'actual_count':len(d),'weather_source':r.url,'weather_unit':'mm','sha256':{f:hashlib.sha256((out/f).read_bytes()).hexdigest() for f in files}}
+          (out/'provenance.json').write_text(json.dumps(meta,indent=2));print(meta)
+          CIVICFIX_EOF
+          cat > code/benchmark.py <<'CIVICFIX_EOF'
+          """NYC 30-day recurrence benchmark; requires complete real 2025 NYC and NOAA CSVs.
+          Optional --gis is a 5-band geographic feature raster made by gis_features.py.
+          No future weather or labels cross the chronological split. No Istanbul validation claimed.
+          """
+          import argparse, json, hashlib
+          from pathlib import Path
+          import numpy as np, pandas as pd
+          from sklearn.compose import ColumnTransformer
+          from sklearn.preprocessing import OneHotEncoder, StandardScaler
+          from sklearn.impute import SimpleImputer
+          from sklearn.pipeline import make_pipeline
+          from sklearn.dummy import DummyClassifier
+          from sklearn.linear_model import LogisticRegression
+          from sklearn.ensemble import HistGradientBoostingClassifier
+          from sklearn.metrics import roc_auc_score, average_precision_score, f1_score
+          import joblib
+          
+          def prepare(raw, weather):
+              d=raw.drop_duplicates('unique_key').dropna(subset=['created_date','latitude','longitude']).copy()
+              d=d[d.borough.ne('Unspecified') & d.latitude.between(40.4,41.0) & d.longitude.between(-74.3,-73.6)].copy()
+              d['created_date']=pd.to_datetime(d.created_date); d=d[d.created_date.between('2025-01-01','2025-12-31 23:59:59')].sort_values(['created_date','unique_key']).reset_index(drop=True)
+              if d.created_date.max().date()!=pd.Timestamp('2025-12-31').date() or d.created_date.min().date()!=pd.Timestamp('2025-01-01').date(): raise ValueError('Need complete 2025 extract (including December follow-up). Verify source completeness separately.')
+              d['cell']=d.latitude.round(3).astype(str)+'_'+d.longitude.round(3).astype(str)
+              d['prior_any']=0;d['prior_90d']=0;d['target']=0
+              for _,g in d.groupby('cell',sort=False):
+                  t=g.created_date.to_numpy(dtype='datetime64[ns]'); idx=g.index
+                  left=np.searchsorted(t,t,side='left');right=np.searchsorted(t,t,side='right')
+                  d.loc[idx,'prior_any']=left
+                  d.loc[idx,'prior_90d']=left-np.searchsorted(t,t-np.timedelta64(90,'D'),side='left')
+                  d.loc[idx,'target']=(np.searchsorted(t,t+np.timedelta64(30,'D'),side='right')>right).astype(int)
+              # Broad categories can be mapped to Istanbul reports with a documented taxonomy.
+              desc=d.descriptor.fillna('').str.lower(); ct=d.complaint_type.fillna('').str.lower()
+              d['issue_group']=np.select([desc.str.contains('flood|sewer backup|overflow|culvert|catch basin'),ct.str.contains('sewer'),ct.str.contains('sidewalk'),ct.str.contains('street')],['water_related','sewer_other','sidewalk','road'],default='other')
+              d['date']=d.created_date.dt.normalize();d['month']=d.created_date.dt.month;d['dow']=d.created_date.dt.dayofweek
+              w=weather.rename(columns={'DATE':'date','PRCP':'rain'});w['date']=pd.to_datetime(w.date);w['rain']=pd.to_numeric(w.rain,errors='coerce');w.loc[w.rain<0,'rain']=np.nan
+              c=pd.DataFrame({'date':pd.date_range('2024-12-29','2025-12-31')}).merge(w[['date','rain']],on='date',how='left',validate='one_to_one')
+              c['rain_prev3d']=c.rain.shift(1).rolling(3,min_periods=3).sum()
+              return d.merge(c[['date','rain_prev3d']],on='date',how='left',validate='many_to_one')
+          
+          GEO=['elevation_m','relative_elevation_m','slope_deg','waterway_distance_m','terrain_index']
+          def join_gis(d,path):
+              import rasterio
+              from rasterio.warp import transform
+              with rasterio.open(path) as src:
+                  if src.count!=5 or list(src.descriptions)!=GEO: raise ValueError('Use the named five-band output of gis_features.py')
+                  x,y=transform('EPSG:4326',src.crs,d.longitude.to_list(),d.latitude.to_list())
+                  vals=np.array([np.ma.filled(v.astype(float),np.nan) for v in src.sample(zip(x,y),masked=True)])
+                  vals[~np.isfinite(vals)]=np.nan
+                  if src.nodata is not None: vals[vals==src.nodata]=np.nan
+              return d.assign(**{name:vals[:,i] for i,name in enumerate(GEO)})
+          
+          def run(d,out,with_gis):
+              # Dates <= Aug 1 have all 30-day outcomes before Sep 1.
+              train=d[d.created_date<'2025-08-02'];test=d[d.created_date.between('2025-09-01','2025-11-30 23:59:59')]
+              if min(len(train),len(test))==0 or train.target.nunique()!=2 or test.target.nunique()!=2: raise ValueError('Need both classes in each split.')
+              if with_gis:
+                  coverage={k:float(v[GEO].notna().all(axis=1).mean()) for k,v in [('train',train),('test',test)]}
