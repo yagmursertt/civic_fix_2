@@ -1,131 +1,3 @@
-1
-2
-3
-4
-5
-6
-7
-8
-9
-10
-11
-12
-13
-14
-15
-16
-17
-18
-19
-20
-21
-22
-23
-24
-25
-26
-27
-28
-29
-30
-31
-32
-33
-34
-35
-36
-37
-38
-39
-40
-41
-42
-43
-44
-45
-46
-47
-48
-49
-50
-51
-52
-53
-54
-55
-56
-57
-58
-59
-60
-61
-62
-63
-64
-65
-66
-67
-68
-69
-70
-71
-72
-73
-74
-75
-76
-77
-78
-79
-80
-81
-82
-83
-84
-85
-86
-87
-88
-89
-90
-91
-92
-93
-94
-95
-96
-97
-98
-99
-100
-101
-102
-103
-104
-105
-106
-107
-108
-109
-110
-111
-112
-113
-114
-115
-116
-117
-118
-119
-120
-121
-122
-123
-124
-125
-126
-127
-128
 name: CivicFix - Real Data Benchmark
 
 on:
@@ -254,3 +126,162 @@ jobs:
               if min(len(train),len(test))==0 or train.target.nunique()!=2 or test.target.nunique()!=2: raise ValueError('Need both classes in each split.')
               if with_gis:
                   coverage={k:float(v[GEO].notna().all(axis=1).mean()) for k,v in [('train',train),('test',test)]}
+                  if min(coverage.values())<.9: raise ValueError(f'GIS coverage below 90%: {coverage}. Obtain broader rasters; no silent low-coverage comparison.')
+                  # Matched subset for fair GIS ablation; exclude incomplete geographic rows from both model variants.
+                  train=train.dropna(subset=GEO);test=test.dropna(subset=GEO)
+              else: coverage=None
+              cat=['issue_group']; base=['month','dow','rain_prev3d','prior_90d','prior_any']; rows=[]; models={}
+              for variant,nums in [('without_gis',base)]+([('with_gis',base+GEO)] if with_gis else []):
+                  for name,est in [('prevalence',DummyClassifier(strategy='prior')),('logistic',LogisticRegression(max_iter=1000,random_state=42)),('hist_gradient_boosting',HistGradientBoostingClassifier(max_iter=120,learning_rate=.08,max_leaf_nodes=21,random_state=42))]:
+                      pre=ColumnTransformer([('cat',OneHotEncoder(handle_unknown='ignore',sparse_output=False),cat),('num',make_pipeline(SimpleImputer(strategy='median',add_indicator=True),StandardScaler()),nums)])
+                      p=make_pipeline(pre,est);p.fit(train[cat+nums],train.target);prob=p.predict_proba(test[cat+nums])[:,1]
+                      # Exactly 10%; deterministic tie order (baseline is arbitrary chronological order).
+                      top=np.argsort(-prob,kind='stable')[:max(1,int(np.ceil(len(test)*.1)))]
+                      rows.append(dict(variant=variant,model=name,roc_auc=roc_auc_score(test.target,prob),average_precision=average_precision_score(test.target,prob),f1_at_05=f1_score(test.target,prob>=.5,zero_division=0),top_decile_precision=float(test.target.iloc[top].mean()),top_decile_n=len(top)))
+                      models[variant+'_'+name]={'pipeline':p,'features':cat+nums}
+              out.mkdir(parents=True,exist_ok=True);pd.DataFrame(rows).to_csv(out/'model_comparison.csv',index=False)
+              meta={'train_n':len(train),'test_n':len(test),'test_prevalence':float(test.target.mean()),'gis_coverage':coverage,'target':'strictly later complaint in same rounded 0.001 degree cell within 30 days','status':'NYC only; no Istanbul performance claim','split':'train Jan 1–Aug 1; embargo Aug 2–31; test Sep 1–Nov 30; December follow-up'}
+              (out/'metadata.json').write_text(json.dumps(meta,indent=2));joblib.dump(models,out/'models.joblib');print(pd.DataFrame(rows).to_string(index=False));return rows
+          
+          if __name__=='__main__':
+              p=argparse.ArgumentParser();p.add_argument('--nyc',required=True,type=Path);p.add_argument('--weather',required=True,type=Path);p.add_argument('--gis');p.add_argument('--out',type=Path,default=Path('results/nyc'));a=p.parse_args()
+              d=prepare(pd.read_csv(a.nyc,low_memory=False),pd.read_csv(a.weather));d=join_gis(d,a.gis) if a.gis else d;run(d,a.out,bool(a.gis))
+              (a.out/'input_sha256.json').write_text(json.dumps({str(f):hashlib.sha256(Path(f).read_bytes()).hexdigest() for f in [a.nyc,a.weather]+([a.gis] if a.gis else [])},indent=2))
+          CIVICFIX_EOF
+          cat > code/fetch_gis.py <<'CIVICFIX_EOF'
+          """Download Copernicus public GLO-30 tiles and mapped OSM waterways. Explicit pilot footprints."""
+          import math,json,time,argparse,hashlib
+          from pathlib import Path
+          from contextlib import ExitStack
+          import requests,rasterio,numpy as np
+          from rasterio.merge import merge
+          from requests.adapters import HTTPAdapter
+          from urllib3.util.retry import Retry
+          from gis_features import build
+          p=argparse.ArgumentParser();p.add_argument('city',choices=['nyc','istanbul']);a=p.parse_args()
+          # west,south,east,north; NYC matches filtering bbox with buffer; Istanbul urban pilot only.
+          bbox={'nyc':(-74.32,40.38,-73.58,41.02),'istanbul':(28.50,40.85,29.60,41.35)}[a.city]
+          w,s,e,n=bbox;epsg={'nyc':32618,'istanbul':32635}[a.city];out=Path('raw_data');out.mkdir(exist_ok=True);tiles=out/'tiles';tiles.mkdir(exist_ok=True)
+          session=requests.Session();session.mount('https://',HTTPAdapter(max_retries=Retry(total=3,backoff_factor=2,status_forcelist=[429,500,502,503,504])))
+          urls=[];paths=[]
+          for lat in range(math.floor(s),math.ceil(n)):
+           for lon in range(math.floor(w),math.ceil(e)):
+            name=f'Copernicus_DSM_COG_10_{"N" if lat>=0 else "S"}{abs(lat):02d}_00_{"E" if lon>=0 else "W"}{abs(lon):03d}_00_DEM';url=f'https://copernicus-dem-30m.s3.amazonaws.com/{name}/{name}.tif';f=tiles/(name+'.tif')
+            if not f.exists():
+             with session.get(url,stream=True,timeout=180) as r:
+              r.raise_for_status()
+              tmp=f.with_suffix('.part')
+              with tmp.open('wb') as h:
+               for chunk in r.iter_content(1024*1024):h.write(chunk)
+              tmp.rename(f)
+            urls.append(url);paths.append(f)
+          with ExitStack() as stack:
+           srcs=[stack.enter_context(rasterio.open(f)) for f in paths];arr,tr=merge(srcs,bounds=bbox,res=(1/3600,1/3600),nodata=-9999,dtype='float32');profile=srcs[0].profile.copy();profile.update(driver='GTiff',height=arr.shape[1],width=arr.shape[2],count=1,dtype='float32',nodata=-9999,transform=tr,compress='deflate');dem=out/f'{a.city}_dem.tif'
+           # Remove incompatible tiled block settings inherited from remote tiles.
+           for key in ('blockxsize','blockysize','tiled'):profile.pop(key,None)
+           with rasterio.open(dem,'w',**profile) as dst:dst.write(arr)
+          # Tiled Overpass queries limit server load; dedupe ways by OSM ID. No silent fallback.
+          features={};endpoints=['https://overpass-api.de/api/interpreter','https://overpass.kumi.systems/api/interpreter']
+          for south in np.arange(s,n,.25):
+           for west in np.arange(w,e,.25):
+            q=f'[out:json][timeout:90];way["waterway"~"^(river|stream|canal|drain|ditch)$"]({south},{west},{min(south+.25,n)},{min(west+.25,e)});out geom;'
+            last=None
+            for endpoint in endpoints:
+             try:
+              r=session.get(endpoint,params={'data':q},timeout=150);r.raise_for_status();j=r.json()
+              if 'remark' in j:raise RuntimeError(j['remark'])
+              for el in j['elements']:
+               coords=[[v['lon'],v['lat']] for v in el.get('geometry',[]) if 'lon' in v and 'lat' in v]
+               if len(coords)>=2:features[el['id']]={'type':'Feature','properties':{'osm_id':el['id'],'waterway':el.get('tags',{}).get('waterway')},'geometry':{'type':'LineString','coordinates':coords}}
+              last=None;break
+             except Exception as ex:last=ex
+            if last:raise RuntimeError(f'Overpass failed: {last}')
+            time.sleep(1)
+          if not features:raise RuntimeError('No OSM waterways retrieved')
+          osm=out/f'{a.city}_waterways.geojson';osm.write_text(json.dumps({'type':'FeatureCollection','features':list(features.values())}));target=out/f'{a.city}_features.tif';build(dem,osm,epsg,target)
+          (out/f'{a.city}_gis_provenance.json').write_text(json.dumps({'bbox':bbox,'epsg':epsg,'dem_urls':urls,'osm_endpoints':endpoints,'osm_way_count':len(features),'downloaded_utc':__import__('datetime').datetime.now(__import__('datetime').timezone.utc).isoformat(),'attribution':'Copernicus DEM GLO-30; © OpenStreetMap contributors (ODbL)','sha256':{f.name:hashlib.sha256(f.read_bytes()).hexdigest() for f in [dem,osm,target]}},indent=2))
+          CIVICFIX_EOF
+          cat > code/gis_features.py <<'CIVICFIX_EOF'
+          """Build identical 30 m metric GIS features in NYC and Istanbul. Raw DEM GeoTIFF and OSM GeoJSON required.
+          Use buffered land coverage; OSM gaps/covered streams and surface elevation limit interpretation.
+          """
+          import argparse,json
+          import numpy as np,rasterio
+          from rasterio.warp import calculate_default_transform,reproject,Resampling,transform_geom
+          from rasterio.features import rasterize
+          from scipy.ndimage import minimum_filter,distance_transform_edt
+          from benchmark import GEO
+          
+          def build(dem,osm,epsg,out):
+              crs=f'EPSG:{epsg}'
+              with rasterio.open(dem) as src:
+                  tr,w,h=calculate_default_transform(src.crs,crs,src.width,src.height,*src.bounds,resolution=30)
+                  z=np.full((h,w),np.nan,dtype='float32');reproject(source=rasterio.band(src,1),destination=z,src_transform=src.transform,src_crs=src.crs,src_nodata=src.nodata,dst_transform=tr,dst_crs=crs,dst_nodata=np.nan,resampling=Resampling.bilinear)
+              valid=np.isfinite(z)
+              if not valid.any():raise ValueError('No valid DEM data')
+              _,nearest=distance_transform_edt(~valid,return_indices=True);v=z[tuple(nearest)]
+              gy,gx=np.gradient(v,30,30);slope=np.degrees(np.arctan(np.hypot(gx,gy)));rel=v-minimum_filter(v,size=15,mode='nearest')
+              features=json.load(open(osm,encoding='utf-8'))['features'];geoms=[]
+              for f in features:
+                  g=f.get('geometry')
+                  if g and g['type'] in ('LineString','MultiLineString','Polygon','MultiPolygon'):geoms.append((transform_geom('EPSG:4326',crs,g),1))
+              if not geoms:raise ValueError('No waterway geometries')
+              r=rasterize(geoms,out_shape=z.shape,transform=tr,all_touched=True,dtype='uint8')
+              if not r.any():raise ValueError('OSM geometry does not overlap DEM')
+              dist=distance_transform_edt(r==0,sampling=(30,30));terrain=100*(.55*np.clip((15-rel)/15,0,1)+.45*np.clip((12-slope)/12,0,1));score=.75*terrain+25*np.exp(-dist/100)
+              with rasterio.open(out,'w',driver='GTiff',height=h,width=w,count=5,dtype='float32',crs=crs,transform=tr,nodata=-9999,compress='deflate') as dst:
+                  for i,(name,arr) in enumerate(zip(GEO,[z,rel,slope,dist,score]),1):dst.write(np.where(valid,arr,-9999).astype('float32'),i);dst.set_band_description(i,name)
+              print(f'Saved {out}; {len(geoms)} mapped waterways; terrain index is not flood probability.')
+          if __name__=='__main__':
+              p=argparse.ArgumentParser();p.add_argument('--dem',required=True);p.add_argument('--osm',required=True);p.add_argument('--epsg',required=True,type=int,choices=[32618,32635]);p.add_argument('--out',required=True);a=p.parse_args();build(a.dem,a.osm,a.epsg,a.out)
+          CIVICFIX_EOF
+      - name: Install Python dependencies
+        working-directory: civicfix_run
+        run: pip install -r requirements.txt
+      - name: Download real NYC and NOAA data
+        working-directory: civicfix_run
+        run: python code/fetch_nyc.py
+      - name: Run leakage-corrected NYC comparison
+        working-directory: civicfix_run
+        run: |
+          python code/benchmark.py --nyc raw_data/nyc311_infra_2025.csv --weather raw_data/nyc_centralpark_2025.csv --out results/nyc
+      - name: NYC geographic features and matched comparison
+        if: ${{ inputs.run_gis }}
+        id: nyc_gis
+        continue-on-error: true
+        working-directory: civicfix_run
+        run: |
+          python code/fetch_gis.py nyc
+          python code/benchmark.py --nyc raw_data/nyc311_infra_2025.csv --weather raw_data/nyc_centralpark_2025.csv --gis raw_data/nyc_features.tif --out results/nyc_gis
+      - name: Istanbul geographic features
+        if: ${{ inputs.run_gis }}
+        id: ist_gis
+        continue-on-error: true
+        working-directory: civicfix_run
+        run: python code/fetch_gis.py istanbul
+      - name: Record status
+        if: always()
+        working-directory: civicfix_run
+        env:
+          NYC_GIS: ${{ steps.nyc_gis.outcome }}
+          IST_GIS: ${{ steps.ist_gis.outcome }}
+        run: |
+          mkdir -p results
+          printf 'NYC GIS: %s\nIstanbul GIS: %s\n' "$NYC_GIS" "$IST_GIS" > results/gis_status.txt
+          if [ -f results/nyc/model_comparison.csv ]; then
+            echo 'NYC benchmark produced:' >> "$GITHUB_STEP_SUMMARY"
+            cat results/nyc/model_comparison.csv >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Upload real data and results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: CivicFix_real_results
+          path: |
+            civicfix_run/results/
+            civicfix_run/raw_data/*.csv
+            civicfix_run/raw_data/*.json
+            civicfix_run/raw_data/*.geojson
+            civicfix_run/raw_data/*_features.tif
+          if-no-files-found: warn
+          retention-days: 30
