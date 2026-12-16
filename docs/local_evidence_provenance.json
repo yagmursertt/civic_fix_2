@@ -1,0 +1,21 @@
+{
+  "park_source": "IBB Sentez Raporu, Table 2-16, printed page 104",
+  "park_url": "https://yaysis.istanbul/storage/files/raporlar/4_SENTEZ_RAPOR1.pdf#page=105",
+  "park_period": "2020-01 to 2022-08",
+  "park_rows": 39,
+  "published_totals": {
+    "complaints": 1164,
+    "requests": 2531,
+    "parks": 4749
+  },
+  "transcribed_sums": {
+    "complaints": 1164,
+    "requests": 2531,
+    "parks": 4749
+  },
+  "audit_note": "Parsed table transcribed; page screenshot inaccessible. Narrative ranking disagrees with table; use tabular entries only. No adjustment. Park counts not sewer or flood data.",
+  "monthly_source": "IPA Istanbul Data Bulletin Jan-Jun 2024, Tables 2-5, pp29-31",
+  "monthly_url": "https://ipa.istanbul/uploads/istanbul-veri-bulteni-ocak-haziran-2024-83039-5dbb0c1a.pdf",
+  "monthly_complaints_sum": 606895,
+  "missing": "All-topic district complaint raw data and district sewer/water fault raw data not retrieved; no Istanbul-specific 300-label benchmark."
+}

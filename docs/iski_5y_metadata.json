@@ -1,0 +1,79 @@
+{
+  "sources": [
+    {
+      "file": "iski-ilce-ve-mahalle-bazl-gelen-ve-cevaplanan-kanal-arza-says-2020.xlsx",
+      "sha256": "0146c650a090783a99d2a656db845a2e1df7a816229581fa14a276a0bb6742a8",
+      "year": 2020,
+      "rows": 977,
+      "headers": [
+        "Yıl",
+        "İlçe",
+        "Mahalle",
+        "Gelen Arıza",
+        "Cevaplanan Arıza"
+      ]
+    },
+    {
+      "file": "iski-ilce-ve-mahalle-bazl-gelen-ve-cevaplanan-kanal-arza-says-2021.xlsx",
+      "sha256": "bb2e05fa29e15e581247fe262d05a997dcf990b151d59b0d52d431364962d058",
+      "year": 2021,
+      "rows": 974,
+      "headers": [
+        "Yıl",
+        "İlçe",
+        "Mahalle",
+        "Gelen Arıza",
+        "Cevaplanan Arıza"
+      ]
+    },
+    {
+      "file": "iski-ilce-ve-mahalle-bazl-gelen-ve-cevaplanan-kanal-arza-says-2022.xlsx",
+      "sha256": "c6756a6e72c79b60e6148997c5510f70fe97ec496bc981b18c1f8ab9ed7c0900",
+      "year": 2022,
+      "rows": 974,
+      "headers": [
+        "Yıl",
+        "İlçe",
+        "Mahalle",
+        "Gelen Arıza",
+        "Cevaplanan Arıza"
+      ]
+    },
+    {
+      "file": "iski-ilce-ve-mahalle-bazl-gelen-ve-cevaplanan-kanal-arza-says-2023.xlsx",
+      "sha256": "bc1e8d466ad0a34f5d07eb2d5ca5fb1ae4df80d6f64ded300e98aee77a31375e",
+      "year": 2023,
+      "rows": 973,
+      "headers": [
+        "YIL",
+        "ILCE",
+        "MAHALLE",
+        "GELEN_ARIZA",
+        "GIDERILEN ARIZA"
+      ]
+    },
+    {
+      "file": "iski-ilce-ve-mahalle-bazl-gelen-ve-cevaplanan-kanal-arza-says-tr-en.xlsx",
+      "sha256": "90025faa7b8624f2600e382e568fe496497e5896683eab01a948a3f62b0b0575",
+      "year": 2019,
+      "rows": 998,
+      "headers": [
+        "Yıl",
+        "İlçe",
+        "Mahalle",
+        "Gelen Arıza",
+        "Cevaplanan Arıza"
+      ]
+    }
+  ],
+  "official_catalog": "https://data.ibb.gov.tr/dataset/iski-ilce-ve-mahalle-bazli-gelen-ve-cevaplanan-kanal-ariza-sayisi",
+  "raw_rows": 4896,
+  "istanbul_rows": 4895,
+  "excluded_rows": 1,
+  "gis_n": 33,
+  "spearman_five_year_mean": {
+    "mean_annual_incoming": 0.0752005347593583,
+    "mean_annual_reports_per_km2": 0.0625
+  },
+  "note": "Annual counts, not event-level outcomes. Missing response preserved; ratio uses recorded responses / incoming. Nonstandard and unknown neighborhoods retained in district totals. Düzce excluded. 2023 earlier GitHub CSV is different and not used."
+}

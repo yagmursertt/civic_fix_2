@@ -1,0 +1,32 @@
+{
+  "source_sha256": "47cbe5495e3623699bb973ff5ff50ba1c23922c229d1c92ca09be7587c1a0d83",
+  "raw_records": 24999,
+  "raw_class_counts": {
+    "0": 4999,
+    "1": 5000,
+    "2": 5000,
+    "3": 5000,
+    "4": 5000
+  },
+  "eligible_unique_records": 18312,
+  "training_records": 17870,
+  "test_records": 300,
+  "train_class_counts": {
+    "0": 4473,
+    "1": 4116,
+    "2": 4250,
+    "3": 3015,
+    "4": 2016
+  },
+  "test_class_counts": {
+    "0": 60,
+    "1": 60,
+    "2": 60,
+    "3": 60,
+    "4": 60
+  },
+  "shared_author_count": 0,
+  "shared_normalized_text_count": 0,
+  "seed": 42,
+  "test_design": "60 per class; randomized stratified holdout; training excludes all test authors and exact normalized text; no hyperparameter tuning; same test for all models; no time or domain independence; near duplicates may remain; privacy exclusions change sample distribution"
+}
