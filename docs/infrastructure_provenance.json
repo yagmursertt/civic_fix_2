@@ -1,0 +1,10 @@
+{
+  "districts": 39,
+  "stormwater_sum_district_rows_km": 4811.64,
+  "wastewater_sum_district_rows_km": 17118.15,
+  "stormwater_reported_total_km": 4822.61,
+  "wastewater_reported_total_metraj_km": 17118.15,
+  "source": "Istanbul IRAP, ISKI 2020, Tables 1.35 and 1.36, printed pp.88–90",
+  "source_url": "https://www.aile.gov.tr/media/105437/irap_istanbul.pdf#page=89",
+  "method": "Transcribed published Metraj column only; PDF screenshot could not be retrieved. Ratios are descriptive, not drainage capacity or flood risk. No imputation. IBB percentages are selected districts only, from IPA Jan–Jun 2024 Tables 7–8. Different periods and denominators; never a training label."
+}
