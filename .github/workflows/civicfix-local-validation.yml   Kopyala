@@ -1,0 +1,127 @@
+name: CivicFix - Local Evidence Validation
+on:
+  workflow_dispatch:
+    inputs:
+      source_run_id:
+        description: Successful GIS Repair run ID
+        required: true
+        default: '49659125729'
+permissions:
+  actions: read
+  contents: read
+jobs:
+  local-evidence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Retrieve original GIS artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: CivicFix_GIS_results
+          run-id: ${{ inputs.source_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: previous_gis
+      - name: Install dependencies
+        run: python -m pip install requests pandas numpy rasterio openpyxl xlrd odfpy
+      - name: Retrieve and audit local evidence
+        shell: bash
+        run: |
+          cat > local_validation.py <<'PYCODE'
+          """Fetch local official data and external Sentinel-1 product. No training. No invented labels."""
+          from pathlib import Path
+          import requests, json, re, zipfile, hashlib, unicodedata, traceback, shutil
+          import pandas as pd
+          import numpy as np
+          import rasterio
+          from rasterio.warp import reproject, Resampling
+          out=Path('local_validation'); out.mkdir(exist_ok=True)
+          s=requests.Session();s.headers['User-Agent']='CivicFix AI academic capstone (Group 8; one-time data retrieval)'
+          status={}
+          def write_json(path,obj):path.write_text(json.dumps(obj,ensure_ascii=False,indent=2,default=str))
+          def norm(t):
+           t=str(t).lower().replace('ı','i');return re.sub(r'[^a-z0-9]+',' ',''.join(c for c in unicodedata.normalize('NFKD',t) if not unicodedata.combining(c))).strip()
+          def fetch(url,path):
+           with s.get(url,stream=True,timeout=(20,180)) as res:
+            res.raise_for_status()
+            if 'text/html' in res.headers.get('Content-Type','').lower():raise ValueError('Download returned HTML, not source data')
+            with path.open('wb') as f:
+             for chunk in res.iter_content(1024*1024):f.write(chunk)
+           return {'url':url,'sha256':hashlib.file_digest(path.open('rb'),'sha256').hexdigest(),'bytes':path.stat().st_size}
+          # Each source is isolated: a missing source never masquerades as a completed analysis.
+          for tag,title,needle in [('ibb','İlçelere Göre İBB Çözüm Merkezi Başvuru Yüzdeleri','ilcelere gore ibb cozum merkezi basvuru yuzdeleri'),('iski_channel','İSKİ İlçe ve Mahalle Bazlı Gelen ve Cevaplanan Kanal Arıza Sayısı','iski ilce ve mahalle bazli gelen ve cevaplanan kanal ariza sayisi'),('iski_water','İSKİ İlçe ve Mahalle Bazlı Gelen ve Cevaplanan Su Arıza Sayısı','iski ilce ve mahalle bazli gelen ve cevaplanan su ariza sayisi')]:
+           folder=out/tag;folder.mkdir(exist_ok=True);errs=[];matches=[]
+           for base in ['https://data.ibb.gov.tr','https://opendata.b40cities.org']:
+            try:
+             a=s.get(base+'/api/3/action/package_search',params={'q':title,'rows':50},timeout=60);a.raise_for_status();data=a.json()['result']['results'];matches=[v for v in data if norm(v.get('title',''))==needle];
+             if matches:break
+            except Exception as e:errs.append(f'{base}: {e}')
+           if not matches:
+            status[tag]={'status':'not retrieved','errors':errs,'title':title};continue
+           meta=matches[0];write_json(folder/'catalog.json',meta);sources=[];tables=[]
+           for i,rs in enumerate(meta.get('resources',[])):
+            fmt=str(rs.get('format','')).lower();url=rs.get('url','');ext=fmt if fmt in ['csv','xlsx','xls','ods'] else next((x for x in ['csv','xlsx','xls','ods'] if re.search(r'\.'+x+r'(?:$|\?)',url,re.I)),None)
+            if not ext:continue
+            path=folder/f'resource_{i}.{ext}'
+            try:
+             src=fetch(url,path);src.update(resource_name=rs.get('name'),format=ext);sources.append(src)
+             if ext=='csv':
+              for enc in ['utf-8-sig','cp1254','latin1']:
+               try:frames={'csv':pd.read_csv(path,sep=None,engine='python',encoding=enc)};break
+               except UnicodeError:continue
+              else:raise ValueError('Could not decode CSV')
+             else:frames=pd.read_excel(path,sheet_name=None)
+             for j,(sheet,df) in enumerate(frames.items()):
+              # Preserve original columns; do not guess which numbers are incidents or aggregate across unknown time periods.
+              tables.append({'file':path.name,'sheet':sheet,'rows':len(df),'columns':[str(x) for x in df.columns],'dtypes':{str(k):str(v) for k,v in df.dtypes.items()}})
+              df.to_csv(folder/f'table_{i}_{j}.csv',index=False)
+            except Exception as e:errs.append(f'{url}: {e}')
+           write_json(folder/'sources.json',sources);write_json(folder/'schemas.json',tables)
+           status[tag]={'status':'tables retrieved, review schema/period' if tables else 'catalog only','tables':len(tables),'errors':errs}
+          # Download independent product, preserve the exact product and create GIS score summaries per native raster class.
+          # Do not call a pixel 'flooded' until the producer's legend/metadata confirms its class. Background is not assumed dry.
+          try:
+           folder=out/'sentinel';folder.mkdir(exist_ok=True)
+           url='https://data.humdata.org/dataset/a8d40333-7c8d-4d20-92c6-8818b01b7f05/resource/a3b8f665-cf9a-46c1-9560-5cc8133d67bd/download/eosrs_2026_019_tur_fl_20261020_fpm_s1_istanbul_v0.8.zip'
+           src=fetch(url,folder/'EOSRS.zip');write_json(folder/'source.json',src)
+           with zipfile.ZipFile(folder/'EOSRS.zip') as z:
+            for member in z.infolist():
+             if member.is_dir():continue
+             name=Path(member.filename).name
+             if name and not name.startswith('._'):
+              with z.open(member) as inp,(folder/name).open('wb') as dst:shutil.copyfileobj(inp,dst)
+           rasters=list(folder.glob('*.tif'))+list(folder.glob('*.tiff'))+list(folder.glob('*.TIF'))
+           gis=next(Path('previous_gis').rglob('istanbul_features.tif'))
+           results=[];audit=[]
+           with rasterio.open(gis) as ref:
+            assert ref.descriptions[4]=='terrain_index'
+            score=ref.read(5,masked=True).filled(np.nan)
+            for path in rasters:
+             with rasterio.open(path) as f:
+              info={'file':path.name,'crs':str(f.crs),'count':f.count,'nodata':f.nodata,'descriptions':f.descriptions,'tags':f.tags(),'shape':f.shape,'colorinterp':[str(v) for v in f.colorinterp]}
+              if not f.crs or f.count!=1:info['status']='inspect legend / georeferencing manually';audit.append(info);continue
+              try: info['color_table']=f.colormap(1)
+              except ValueError:pass
+              src_values=f.read(1,masked=True).astype('float32').filled(np.nan)
+              aligned=np.full(ref.shape,np.nan,dtype='float32')
+              reproject(src_values,aligned,src_transform=f.transform,src_crs=f.crs,src_nodata=np.nan,dst_transform=ref.transform,dst_crs=ref.crs,dst_nodata=np.nan,resampling=Resampling.nearest)
+              valid=np.isfinite(score)&np.isfinite(aligned);values=np.unique(aligned[valid]);info['overlap_pixels']=int(valid.sum());info['unique_classes_in_overlap']=int(len(values));audit.append(info)
+              if len(values)>256:continue
+              for v in values:
+               q=score[valid&(aligned==v)];results.append({'source_raster':path.name,'native_value':float(v),'overlap_cells':int(q.size),'mean_index':float(q.mean()),'median_index':float(np.median(q)),'p25_index':float(np.quantile(q,.25)),'p75_index':float(np.quantile(q,.75))})
+           write_json(folder/'raster_audit.json',audit);pd.DataFrame(results,columns=['source_raster','native_value','overlap_cells','mean_index','median_index','p25_index','p75_index']).to_csv(folder/'index_by_native_class.csv',index=False)
+           status['sentinel']={'status':'native classes aligned; legend confirmation required' if results else 'downloaded; no usable categorical overlap','tables':len(results),'note':'No ROC/AUC or flood accuracy until confirmed flood/non-flood coverage.'}
+          except Exception as e:
+           status['sentinel']={'status':'not completed','error':str(e),'traceback':traceback.format_exc()}
+          write_json(out/'status.json',status);print(json.dumps(status,ensure_ascii=False,indent=2))
+          PYCODE
+          python local_validation.py
+      - name: Upload local validation data and status
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: CivicFix_local_validation
+          path: local_validation/
+          if-no-files-found: error
